@@ -15572,3 +15572,85 @@ func TestJetStreamConsumerNakPreservedAcrossUnrelatedSubjectPurge(t *testing.T) 
 	_, err = sub.Fetch(1, nats.MaxWait(200*time.Millisecond))
 	require_Error(t, err, nats.ErrTimeout)
 }
+
+func TestJetStreamConsumerInterestCheckFloorLoweredWhenInterestMovesBack(t *testing.T) {
+	const numMsgs = 10
+	for _, test := range []struct {
+		name   string
+		change func(t *testing.T, js nats.JetStreamContext, o *consumer)
+	}{
+		{"FilterUpdate", func(t *testing.T, js nats.JetStreamContext, o *consumer) {
+			_, err := js.UpdateConsumer("TEST", &nats.ConsumerConfig{
+				Durable: "C", FilterSubject: "foo.data", AckPolicy: nats.AckExplicitPolicy,
+			})
+			require_NoError(t, err)
+		}},
+		{"Reset", func(t *testing.T, js nats.JetStreamContext, o *consumer) {
+			_, _, err := o.resetStartingSeq(1, _EMPTY_, false, false)
+			require_NoError(t, err)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:      "TEST",
+				Subjects:  []string{"foo.*"},
+				Retention: nats.InterestPolicy,
+			})
+			require_NoError(t, err)
+			_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "HOLD", AckPolicy: nats.AckExplicitPolicy})
+			require_NoError(t, err)
+			filter := "foo.data"
+			if test.name == "FilterUpdate" {
+				filter = "foo.idle"
+			}
+			sub, err := js.PullSubscribe(filter, "C", nats.BindStream("TEST"))
+			require_NoError(t, err)
+			for range numMsgs {
+				_, err = js.Publish("foo.data", nil)
+				require_NoError(t, err)
+			}
+			if test.name == "Reset" {
+				msgs, err := sub.Fetch(numMsgs)
+				require_NoError(t, err)
+				for _, m := range msgs {
+					require_NoError(t, m.AckSync())
+				}
+			}
+
+			mset, err := s.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			mset.checkInterestState()
+			require_Equal(t, consumerCheckFloor(t, mset, "C"), numMsgs+1)
+
+			test.change(t, js, mset.lookupConsumer("C"))
+			require_Equal(t, consumerCheckFloor(t, mset, "C"), 1)
+
+			// The messages are only of interest to C now, and must survive interest checks.
+			require_NoError(t, js.DeleteConsumer("TEST", "HOLD"))
+			mset.checkInterestState()
+			mset.checkInterestState()
+			require_Equal(t, mset.state().Msgs, numMsgs)
+
+			sub, err = js.PullSubscribe("foo.data", "C", nats.BindStream("TEST"))
+			require_NoError(t, err)
+			msgs, err := sub.Fetch(numMsgs)
+			require_NoError(t, err)
+			require_Len(t, len(msgs), numMsgs)
+		})
+	}
+}
+
+func consumerCheckFloor(t *testing.T, mset *stream, name string) uint64 {
+	t.Helper()
+	o := mset.lookupConsumer(name)
+	require_NotNil(t, o)
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.chkflr
+}

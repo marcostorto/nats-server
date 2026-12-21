@@ -458,6 +458,7 @@ type consumer struct {
 	adflr             uint64             // ack delivery floor
 	asflr             uint64             // ack store floor
 	chkflr            uint64             // our check floor, interest streams only.
+	chkgen            uint64             // incremented when the check floor is lowered.
 	npc               int64              // Num Pending Count
 	npf               uint64             // Num Pending Floor Sequence
 	dsubj             string
@@ -2759,6 +2760,8 @@ func (o *consumer) updateConfig(cfg *ConsumerConfig) error {
 				}
 			}
 		}
+		// The new filters can match messages the previous ones made us skip.
+		o.lowerCheckFloor(o.asflr + 1)
 	}
 
 	// Check whether the pause has changed
@@ -3087,6 +3090,7 @@ func (o *consumer) resetLocalStartingSeq(seq uint64) (bool, error) {
 	o.rdqi.Empty()
 	o.sseq, o.dseq = seq, 1
 	o.adflr, o.asflr = o.dseq-1, o.sseq-1
+	o.lowerCheckFloor(o.sseq)
 	o.ldt, o.lat = time.Time{}, time.Time{}
 	return recalcPending, nil
 }
@@ -7400,7 +7404,7 @@ func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
 	if filters == nil && subjf != nil {
 		filter, wc = subjf[0].subject, subjf[0].hasWildcard
 	}
-	chkfloor := o.chkflr
+	chkfloor, chkgen := o.chkflr, o.chkgen
 	o.mu.RUnlock()
 
 	if err != nil {
@@ -7421,11 +7425,7 @@ func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
 	// This can happen if the stream has been reset and has not caught up yet.
 	// We have no interest in any of the stream's messages, so our check floor is our ack floor+1.
 	if asflr > ss.LastSeq {
-		o.mu.Lock()
-		if asflr+1 > o.chkflr {
-			o.chkflr = asflr + 1
-		}
-		o.mu.Unlock()
+		o.raiseCheckFloor(asflr+1, chkgen)
 		return errAckFloorHigherThanLastSeq
 	}
 
@@ -7489,14 +7489,27 @@ func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
 		}
 	}
 
-	o.mu.Lock()
 	// Update our check floor.
-	// Check floor must never be greater than ack floor+1, otherwise subsequent calls to this function would skip work.
-	if retryAsflr > o.chkflr {
-		o.chkflr = retryAsflr
-	}
-	o.mu.Unlock()
+	// Check floor must never be above the next message of interest to us past our ack floor,
+	// otherwise subsequent calls to this function would skip work.
+	o.raiseCheckFloor(retryAsflr, chkgen)
 	return nil
+}
+
+// raiseCheckFloor moves the check floor up to seq, unless it was lowered since gen was read.
+func (o *consumer) raiseCheckFloor(seq, gen uint64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.chkgen == gen && seq > o.chkflr {
+		o.chkflr = seq
+	}
+}
+
+// lowerCheckFloor moves the check floor down to seq, for when we can become interested in messages below it.
+// Lock should be held.
+func (o *consumer) lowerCheckFloor(seq uint64) {
+	o.chkflr = min(o.chkflr, seq)
+	o.chkgen++
 }
 
 func (o *consumer) resetPtmr(delay time.Duration) {
