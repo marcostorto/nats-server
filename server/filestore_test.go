@@ -20116,3 +20116,54 @@ func TestFileStoreFlushStreamStateLoopPermissionErrorNoDeadlock(t *testing.T) {
 		return nil
 	})
 }
+
+func TestFileStoreLoadNextMsgSkipsUnloadedBlocksWithManySubjects(t *testing.T) {
+	fcfg := FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 256 * 1024}
+	fs, err := newFileStore(fcfg, StreamConfig{Name: "zzz", Subjects: []string{"foo.>"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	// More subjects than we'd normally want to match a wildcard against.
+	const numSubjects = 70_000
+	_, _, err = fs.StoreMsg("foo.early.1", nil, nil, 0)
+	require_NoError(t, err)
+	for i := range numSubjects {
+		_, _, err = fs.StoreMsg(fmt.Sprintf("foo.data.%d", i), nil, nil, 0)
+		require_NoError(t, err)
+	}
+	late, _, err := fs.StoreMsg("foo.late.1", nil, nil, 0)
+	require_NoError(t, err)
+	for i := range numSubjects {
+		_, _, err = fs.StoreMsg(fmt.Sprintf("foo.data.%d", i), nil, nil, 0)
+		require_NoError(t, err)
+	}
+	require_True(t, len(fs.blks) > 10)
+
+	loads := func(unload bool) (n uint64) {
+		fs.mu.RLock()
+		defer fs.mu.RUnlock()
+		for _, mb := range fs.blks {
+			mb.mu.Lock()
+			if unload && mb != fs.lmb {
+				mb.fss = nil
+				mb.clearCacheAndOffset()
+			}
+			n += mb.cloads
+			mb.mu.Unlock()
+		}
+		return n
+	}
+
+	// All matches are behind us.
+	before := loads(true)
+	_, _, err = fs.LoadNextMsg("foo.early.*", true, 2, nil)
+	require_Error(t, err, ErrStoreEOF)
+	require_Equal(t, loads(false)-before, 1)
+
+	// The next match is many blocks ahead.
+	before = loads(true)
+	_, seq, err := fs.LoadNextMsg("foo.late.*", true, 2, nil)
+	require_NoError(t, err)
+	require_Equal(t, seq, late)
+	require_Equal(t, loads(false)-before, 2)
+}

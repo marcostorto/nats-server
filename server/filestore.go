@@ -3286,6 +3286,13 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
 	return nil, didLoad, ErrStoreMsgNotFound
 }
 
+// needsLoadForSubjects returns whether matching subjects needs this block to be loaded from disk.
+func (mb *msgBlock) needsLoadForSubjects() bool {
+	mb.mu.RLock()
+	defer mb.mu.RUnlock()
+	return mb.fssNotLoaded() && mb.cacheNotLoaded()
+}
+
 // Find the first matching message.
 // fs lock should be held.
 func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *StoreMsg) (*StoreMsg, bool, error) {
@@ -10174,9 +10181,10 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 				// TODO(dlc) - For v2 track these by filter subject since they will represent filtered consumers.
 				// We should not do this at all if we are already on the last block.
 				// Nor if the next block is the last one, since we can simply skip to it.
-				// Also if we are a wildcard do not check if large subject space.
+				// Also if we are a wildcard do not check if large subject space, unless the
+				// next block would need to be loaded from disk, which is far more expensive.
 				const wcMaxSizeToCheck = 64 * 1024
-				if i == bi && i < len(fs.blks)-2 && (!wc || fs.psim.Size() < wcMaxSizeToCheck) {
+				if i == bi && i < len(fs.blks)-2 && (!wc || fs.psim.Size() < wcMaxSizeToCheck || fs.blks[i+1].needsLoadForSubjects()) {
 					nbi, err := fs.checkSkipFirstBlock(filter, wc, bi)
 					// Nothing available.
 					if err == ErrStoreEOF {
