@@ -9741,6 +9741,63 @@ func (mset *stream) matchingInterest(seq uint64, subj string) (matched, needed b
 	return matched, needed
 }
 
+// Above this amount of messages to check for interest, do so in a separate go routine.
+const maxInlineInterestCheck = 100_000
+
+// removeConsumedMsgs reads the stream once to remove messages that all consumers matching them are done with.
+// This happens in the background if there are many messages to check.
+// Messages that don't match any consumer are kept, since a consumer that isn't durable may not be back yet.
+// This is to check for dangling messages on interest retention streams after a restart.
+func (mset *stream) removeConsumedMsgs() {
+	var ss StreamState
+	mset.store.FastState(&ss)
+
+	// No consumer can be done with messages past the highest one delivered or acked.
+	var last uint64
+	for _, o := range mset.getConsumers() {
+		o.mu.RLock()
+		asflr, sseq := o.asflr, o.sseq
+		o.mu.RUnlock()
+		if asflr > ss.LastSeq {
+			mset.warnAckFloorAhead(o, asflr, ss.LastSeq)
+		}
+		last = max(last, asflr)
+		if sseq > 0 {
+			last = max(last, sseq-1)
+		}
+	}
+	last = min(last, ss.LastSeq)
+	if last < ss.FirstSeq {
+		return
+	}
+
+	if last-ss.FirstSeq > maxInlineInterestCheck {
+		go mset.removeConsumedMsgsInRange(ss.FirstSeq, last)
+	} else {
+		mset.removeConsumedMsgsInRange(ss.FirstSeq, last)
+	}
+}
+
+func (mset *stream) removeConsumedMsgsInRange(first, last uint64) {
+	var smv StoreMsg
+	for seq := first; seq <= last && !mset.closed.Load(); {
+		sm, _, err := mset.store.LoadNextMsg(_EMPTY_, false, seq, &smv)
+		if err != nil || sm.seq > last {
+			return
+		}
+		if matched, needed := mset.matchingInterest(sm.seq, sm.subj); matched && !needed {
+			mset.ackMsg(nil, sm.seq)
+		}
+		seq = sm.seq + 1
+	}
+}
+
+// Warn about stream state vs a consumer's ack floor.
+func (mset *stream) warnAckFloorAhead(o *consumer, asflr, lseq uint64) {
+	mset.srv.RateLimitWarnf("Detected consumer '%s > %s > %s' ack floor %d is ahead of stream's last sequence %d",
+		mset.accName(), mset.name(), o.String(), asflr, lseq)
+}
+
 // This is to check for dangling messages on interest and workqueue retention streams. Only called on account enable.
 // Issue https://github.com/nats-io/nats-server/issues/3612
 func (mset *stream) checkForOrphanMsgs() {
@@ -9749,7 +9806,6 @@ func (mset *stream) checkForOrphanMsgs() {
 	for _, o := range mset.consumers {
 		consumers = append(consumers, o)
 	}
-	accName, stream := mset.acc.Name, mset.cfg.Name
 
 	var ss StreamState
 	mset.store.FastState(&ss)
@@ -9758,13 +9814,10 @@ func (mset *stream) checkForOrphanMsgs() {
 	for _, o := range consumers {
 		if err := o.checkStateForInterestStream(&ss); err == errAckFloorHigherThanLastSeq {
 			o.mu.RLock()
-			s, consumer := o.srv, o.name
 			state, _ := o.store.State()
 			asflr := state.AckFloor.Stream
 			o.mu.RUnlock()
-			// Warn about stream state vs our ack floor.
-			s.RateLimitWarnf("Detected consumer '%s > %s > %s' ack floor %d is ahead of stream's last sequence %d",
-				accName, stream, consumer, asflr, ss.LastSeq)
+			mset.warnAckFloorAhead(o, asflr, ss.LastSeq)
 		}
 	}
 }

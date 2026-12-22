@@ -1322,8 +1322,14 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 	encrypted := s.getOpts().JetStreamKey != _EMPTY_
 	sc := s.getOpts().JetStreamCipher
 
-	doConsumers := func(mset *stream, odir string) {
-		ofis, _ := os.ReadDir(odir)
+	// Returns whether all consumers were recovered.
+	doConsumers := func(mset *stream, odir string) bool {
+		ofis, err := os.ReadDir(odir)
+		if err != nil && !os.IsNotExist(err) {
+			s.Warnf("  Error reading consumers for stream '%s > %s': %v", mset.accName(), mset.name(), err)
+			return false
+		}
+		var recovered int
 		if len(ofis) > 0 {
 			s.Noticef("  Recovering %d consumers for stream - '%s > %s'", len(ofis), mset.accName(), mset.name())
 		}
@@ -1452,7 +1458,9 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 			if !cfg.Created.IsZero() {
 				obs.setCreatedTime(cfg.Created)
 			}
+			recovered++
 		}
+		return recovered == len(ofis)
 	}
 
 	// Now recover the streams.
@@ -1706,12 +1714,20 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 
 		// Now do the consumers.
 		odir := filepath.Join(sdir, fi.Name(), consumerDir)
-		doConsumers(mset, odir)
+		allRecovered := doConsumers(mset, odir)
 
 		// Collect to check for dangling messages.
 		// TODO(dlc) - Can be removed eventually.
 		if cfg.StreamConfig.Retention != LimitsPolicy {
-			mset.checkForOrphanMsgs()
+			if cfg.StreamConfig.Retention != InterestPolicy || s.JetStreamIsClustered() {
+				mset.checkForOrphanMsgs()
+			} else if allRecovered {
+				mset.removeConsumedMsgs()
+			} else {
+				// We can't tell which messages are still needed by the consumers we couldn't recover.
+				s.Warnf("  Not checking for dangling messages for stream '%s > %s', not all consumers were recovered",
+					mset.accName(), mset.name())
+			}
 			mset.checkConsumerReplication()
 		}
 

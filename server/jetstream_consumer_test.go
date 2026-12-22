@@ -15737,6 +15737,90 @@ func TestJetStreamConsumerDeleteReleasesInterestWithLargeBacklog(t *testing.T) {
 	})
 }
 
+func TestJetStreamConsumerInterestCheckOnStartup(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		prepare  func(t *testing.T, dir string)
+		expected uint64
+	}{
+		// Messages consumed by all remaining consumers are removed, those without any consumer are kept.
+		{"AllRecovered", func(t *testing.T, dir string) {
+			require_NoError(t, os.RemoveAll(dir))
+		}, 7 + 10},
+		// We don't know what the consumer needs, so keep everything.
+		{"CorruptConfig", func(t *testing.T, dir string) {
+			require_NoError(t, os.WriteFile(filepath.Join(dir, JetStreamMetaFile), []byte("bad"), defaultFilePerms))
+		}, 20},
+		{"MissingConfig", func(t *testing.T, dir string) {
+			require_NoError(t, os.Remove(filepath.Join(dir, JetStreamMetaFile)))
+		}, 20},
+		{"CorruptState", func(t *testing.T, dir string) {
+			require_NoError(t, os.WriteFile(filepath.Join(dir, consumerState), []byte("bad"), defaultFilePerms))
+		}, 20},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer func() { s.Shutdown() }()
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Retention: nats.InterestPolicy})
+			require_NoError(t, err)
+			_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "KEPT", FilterSubject: "foo.shared", AckPolicy: nats.AckExplicitPolicy})
+			require_NoError(t, err)
+			_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "LOST", AckPolicy: nats.AckExplicitPolicy})
+			require_NoError(t, err)
+			for range 10 {
+				_, err = js.Publish("foo.shared", nil)
+				require_NoError(t, err)
+				_, err = js.Publish("foo.other", nil)
+				require_NoError(t, err)
+			}
+
+			// Leave some pending, some not delivered.
+			sub, err := js.PullSubscribe("foo.shared", "KEPT", nats.Bind("TEST", "KEPT"))
+			require_NoError(t, err)
+			msgs, err := sub.Fetch(5)
+			require_NoError(t, err)
+			for _, i := range []int{0, 1, 3} {
+				require_NoError(t, msgs[i].AckSync())
+			}
+
+			mset, err := s.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			require_Equal(t, mset.state().Msgs, 20)
+			dir := filepath.Join(mset.store.(*fileStore).fcfg.StoreDir, consumerDir, "LOST")
+
+			nc.Close()
+			sd := s.JetStreamConfig().StoreDir
+			s.Shutdown()
+			test.prepare(t, dir)
+			s = RunJetStreamServerOnPort(-1, sd)
+
+			mset, err = s.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+				if state := mset.state(); state.Msgs != test.expected {
+					return fmt.Errorf("expected %d messages, got %d", test.expected, state.Msgs)
+				}
+				return nil
+			})
+			time.Sleep(250 * time.Millisecond)
+			require_Equal(t, mset.state().Msgs, test.expected)
+
+			// The remaining consumer still gets everything it didn't ack.
+			nc, js = jsClientConnect(t, s)
+			defer nc.Close()
+			sub, err = js.PullSubscribe("foo.shared", "KEPT", nats.Bind("TEST", "KEPT"))
+			require_NoError(t, err)
+			msgs, err = sub.Fetch(5)
+			require_NoError(t, err)
+			require_Len(t, len(msgs), 5)
+		})
+	}
+}
+
 func TestJetStreamConsumerSubjectFiltersCovers(t *testing.T) {
 	filters := func(subjects ...string) (sf subjectFilters) {
 		for _, subj := range subjects {

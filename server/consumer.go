@@ -7119,13 +7119,6 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 	var rmseqs []uint64
 	mset.mu.RLock()
 
-	// If over this amount of messages to check, optimistically call to checkInterestState().
-	// It will not always do the right thing in removing messages that lost interest, but ensures
-	// we don't degrade performance by doing a linear scan through the whole stream.
-	// Messages might need to expire based on limits to be cleaned up.
-	// TODO(dlc) - Better way?
-	const bailThresh = 100_000
-
 	// Check if we would be spending too much time here and defer to separate go routine.
 	if len(mset.consumers) == 0 {
 		mset.mu.RUnlock()
@@ -7139,15 +7132,21 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 		mset.clearAllPreAcksBelowFloor(state.FirstSeq)
 		return
 	} else if ignoreInterest && !mset.isClustered() {
+		// Being deleted, so only messages we still needed can have lost interest.
 		mset.mu.RUnlock()
 		release := o.interestReleaser(mset, stop)
-		if stop-start > bailThresh {
+		if stop-start > maxInlineInterestCheck {
 			go release()
 		} else {
 			release()
 		}
 		return
-	} else if stop-start > bailThresh {
+	} else if stop-start > maxInlineInterestCheck {
+		// Optimistically call to checkInterestState().
+		// It will not always do the right thing in removing messages that lost interest, but ensures
+		// we don't degrade performance by doing a linear scan through the whole stream.
+		// Messages might need to expire based on limits to be cleaned up.
+		// TODO(dlc) - Better way?
 		mset.mu.RUnlock()
 		go mset.checkInterestState()
 		return
