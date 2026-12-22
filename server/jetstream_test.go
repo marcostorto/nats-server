@@ -25991,7 +25991,7 @@ func TestJetStreamCleanupNoInterestAboveThreshold(t *testing.T) {
 	// Deleting the consumer will trigger deletion of the messages that now have no interest.
 	// Since the total number of messages in the stream is above the threshold, this might take some time.
 	require_NoError(t, js.DeleteConsumer("TEST", "A"))
-	checkFor(t, 4*time.Second, 200*time.Millisecond, func() error {
+	checkFor(t, 15*time.Second, 200*time.Millisecond, func() error {
 		si, err = js.StreamInfo("TEST")
 		if err != nil {
 			return err

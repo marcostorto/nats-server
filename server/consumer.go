@@ -7138,6 +7138,15 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 		// Also make sure we clear any pending acks.
 		mset.clearAllPreAcksBelowFloor(state.FirstSeq)
 		return
+	} else if ignoreInterest && !mset.isClustered() {
+		mset.mu.RUnlock()
+		release := o.interestReleaser(mset, stop)
+		if stop-start > bailThresh {
+			go release()
+		} else {
+			release()
+		}
+		return
 	} else if stop-start > bailThresh {
 		mset.mu.RUnlock()
 		go mset.checkInterestState()
@@ -7156,6 +7165,95 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 	// These can be removed.
 	for _, seq := range rmseqs {
 		mset.store.RemoveMsg(seq)
+	}
+}
+
+// neededFrom returns the sequence from which on we need all messages matching our filters, mirrors needAck.
+// Lock should be held.
+func (o *consumer) neededFrom() uint64 {
+	if o.cfg.AckPolicy == AckExplicit {
+		return max(o.asflr+1, o.sseq)
+	}
+	return o.asflr + 1
+}
+
+// covers returns whether all subjects matching the other filters match these filters too.
+// No filters means all subjects.
+func (s subjectFilters) covers(other subjectFilters) bool {
+	if len(s) == 0 {
+		return true
+	}
+	for _, of := range other {
+		if !slices.ContainsFunc(s, func(f *subjectFilter) bool { return subjectIsSubsetMatch(of.subject, f.subject) }) {
+			return false
+		}
+	}
+	return len(other) > 0
+}
+
+// interestReleaser returns a function removing the messages up to last that only this deleted consumer needed.
+// Those can only be the ones it had not acked, or not received yet. Its interest is captured when called.
+// No lock held on entry.
+func (o *consumer) interestReleaser(mset *stream, last uint64) func() {
+	o.mu.RLock()
+	next, subjf := o.neededFrom(), o.subjf
+	// Redelivered is tracked for messages that reached max deliveries as well.
+	seqs := slices.Collect(maps.Keys(o.rdc))
+	if o.cfg.AckPolicy == AckExplicit {
+		seqs = slices.AppendSeq(seqs, maps.Keys(o.pending))
+	}
+	filters, filter, wc := o.filters, _EMPTY_, false
+	if filters == nil && subjf != nil {
+		filter, wc = subjf[0].subject, subjf[0].hasWildcard
+	}
+	o.mu.RUnlock()
+
+	slices.Sort(seqs)
+	seqs = slices.Compact(seqs)
+
+	// No need to look at messages another consumer still needs all of.
+	for _, oc := range mset.getConsumers() {
+		oc.mu.RLock()
+		if oc.isLeader() && oc.subjf.covers(subjf) {
+			last = min(last, oc.neededFrom()-1)
+		}
+		oc.mu.RUnlock()
+	}
+
+	return func() {
+		store := mset.store
+		release := func() {
+			for _, seq := range seqs {
+				mset.ackMsg(o, seq)
+			}
+			seqs = seqs[:0]
+		}
+		release()
+
+		// Remove in batches. Looking for the next message from the start of the stream needs to check all
+		// matching subjects, so we'd do that for every message if we'd remove them one by one.
+		const batchSize = 10_000
+		defer release()
+		var smv StoreMsg
+		for next <= last && !mset.closed.Load() {
+			var sm *StoreMsg
+			var err error
+			if filters != nil {
+				sm, _, err = store.LoadNextMsgMulti(filters, next, &smv)
+			} else {
+				sm, _, err = store.LoadNextMsg(filter, wc, next, &smv)
+			}
+			if err != nil || sm.seq > last {
+				return
+			}
+			// Only ask the consumers matching the subject first, since ackMsg asks all of them under the stream lock.
+			if _, needed := mset.matchingInterest(sm.seq, sm.subj); !needed {
+				if seqs = append(seqs, sm.seq); len(seqs) >= batchSize {
+					release()
+				}
+			}
+			next = sm.seq + 1
+		}
 	}
 }
 

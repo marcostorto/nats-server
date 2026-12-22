@@ -9727,6 +9727,20 @@ func (a *Account) RestoreStream(ncfg *StreamConfig, r io.Reader) (*stream, error
 	return mset, nil
 }
 
+// matchingInterest returns whether any consumer matches the subject, and whether any of those need the message.
+func (mset *stream) matchingInterest(seq uint64, subj string) (matched, needed bool) {
+	mset.clsMu.RLock()
+	defer mset.clsMu.RUnlock()
+	if mset.csl == nil {
+		return false, false
+	}
+	mset.csl.Match(subj, func(o *consumer) {
+		matched = true
+		needed = needed || o.needAck(seq, &subj)
+	})
+	return matched, needed
+}
+
 // This is to check for dangling messages on interest and workqueue retention streams. Only called on account enable.
 // Issue https://github.com/nats-io/nats-server/issues/3612
 func (mset *stream) checkForOrphanMsgs() {

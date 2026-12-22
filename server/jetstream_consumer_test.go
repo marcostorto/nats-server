@@ -15572,3 +15572,224 @@ func TestJetStreamConsumerNakPreservedAcrossUnrelatedSubjectPurge(t *testing.T) 
 	_, err = sub.Fetch(1, nats.MaxWait(200*time.Millisecond))
 	require_Error(t, err, nats.ErrTimeout)
 }
+
+func TestJetStreamConsumerDeleteOnlyReleasesOwnInterest(t *testing.T) {
+	fetch := func(t *testing.T, sub *nats.Subscription, n int) []*nats.Msg {
+		t.Helper()
+		msgs, err := sub.Fetch(n, nats.MaxWait(2*time.Second))
+		require_NoError(t, err)
+		require_Len(t, len(msgs), n)
+		return msgs
+	}
+	for _, test := range []struct {
+		name    string
+		cfg     nats.ConsumerConfig
+		consume func(t *testing.T, sub *nats.Subscription)
+	}{
+		{"NotDelivered", nats.ConsumerConfig{AckPolicy: nats.AckExplicitPolicy}, nil},
+		{"Pending", nats.ConsumerConfig{AckPolicy: nats.AckExplicitPolicy}, func(t *testing.T, sub *nats.Subscription) {
+			msgs := fetch(t, sub, 6)
+			require_NoError(t, msgs[1].AckSync())
+			require_NoError(t, msgs[4].AckSync())
+		}},
+		{"MaxDelivered", nats.ConsumerConfig{AckPolicy: nats.AckExplicitPolicy, MaxDeliver: 1, AckWait: 100 * time.Millisecond}, func(t *testing.T, sub *nats.Subscription) {
+			fetch(t, sub, 10)
+			time.Sleep(500 * time.Millisecond)
+		}},
+		{"AckAll", nats.ConsumerConfig{AckPolicy: nats.AckAllPolicy}, func(t *testing.T, sub *nats.Subscription) {
+			require_NoError(t, fetch(t, sub, 6)[2].AckSync())
+		}},
+		{"AckNone", nats.ConsumerConfig{AckPolicy: nats.AckNonePolicy}, func(t *testing.T, sub *nats.Subscription) {
+			fetch(t, sub, 4)
+		}},
+		{"MultipleFilters", nats.ConsumerConfig{AckPolicy: nats.AckExplicitPolicy, FilterSubjects: []string{"foo.mine", "foo.shared"}}, func(t *testing.T, sub *nats.Subscription) {
+			require_NoError(t, fetch(t, sub, 4)[0].AckSync())
+		}},
+		{"CaughtUp", nats.ConsumerConfig{AckPolicy: nats.AckExplicitPolicy}, func(t *testing.T, sub *nats.Subscription) {
+			for _, m := range fetch(t, sub, 20) {
+				require_NoError(t, m.AckSync())
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Retention: nats.InterestPolicy})
+			require_NoError(t, err)
+			_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "OTHER", FilterSubject: "foo.shared", AckPolicy: nats.AckExplicitPolicy})
+			require_NoError(t, err)
+			cfg := test.cfg
+			cfg.Durable = "GONE"
+			_, err = js.AddConsumer("TEST", &cfg)
+			require_NoError(t, err)
+
+			for range 10 {
+				_, err = js.Publish("foo.shared", nil)
+				require_NoError(t, err)
+				_, err = js.Publish("foo.mine", nil)
+				require_NoError(t, err)
+			}
+			if test.consume != nil {
+				sub, err := js.PullSubscribe(_EMPTY_, "GONE", nats.Bind("TEST", "GONE"))
+				require_NoError(t, err)
+				test.consume(t, sub)
+			}
+			// The other consumer is done with one message.
+			other, err := js.PullSubscribe("foo.shared", "OTHER", nats.Bind("TEST", "OTHER"))
+			require_NoError(t, err)
+			require_NoError(t, fetch(t, other, 1)[0].AckSync())
+
+			mset, err := s.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			mset.checkInterestState()
+
+			require_NoError(t, js.DeleteConsumer("TEST", "GONE"))
+			require_Equal(t, mset.state().Msgs, 9)
+			fetch(t, other, 9)
+		})
+	}
+}
+
+func TestJetStreamConsumerDeleteReleasesInterestWithLargeBacklog(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.>"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	consumers := map[string]string{"HOLD": "foo.hold", "BEHIND": "foo.data.*", "GONE": "foo.>", "ACKER": "foo.data.*"}
+	for i := range 10 {
+		consumers[fmt.Sprintf("IDLE_%d", i)] = "foo.idle.*"
+	}
+	for name, filter := range consumers {
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: name, FilterSubject: filter, AckPolicy: nats.AckNonePolicy})
+		require_NoError(t, err)
+	}
+	_, err = js.Publish("foo.hold", nil)
+	require_NoError(t, err)
+
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	const numMsgs = 110_000
+	payload := make([]byte, 512)
+	for i := range numMsgs {
+		_, _, err = mset.store.StoreMsg(fmt.Sprintf("foo.data.%d", i%70_000), nil, payload, 0)
+		require_NoError(t, err)
+	}
+
+	sub, err := js.PullSubscribe("foo.data.*", "ACKER", nats.Bind("TEST", "ACKER"))
+	require_NoError(t, err)
+	for n := 0; n < numMsgs; {
+		msgs, err := sub.Fetch(1000)
+		require_NoError(t, err)
+		n += len(msgs)
+	}
+
+	// Deleting a consumer shouldn't read the stream if it has nothing left to consume,
+	// or if another consumer needs everything it had left to consume.
+	fs := mset.store.(*fileStore)
+	unload := func() {
+		fs.mu.RLock()
+		defer fs.mu.RUnlock()
+		for _, mb := range fs.blks {
+			mb.mu.Lock()
+			if mb != fs.lmb {
+				mb.fss = nil
+				mb.clearCacheAndOffset()
+			}
+			mb.mu.Unlock()
+		}
+	}
+	loads := func() (n uint64) {
+		fs.mu.RLock()
+		defer fs.mu.RUnlock()
+		for _, mb := range fs.blks {
+			mb.mu.RLock()
+			n += mb.cloads
+			mb.mu.RUnlock()
+		}
+		return n
+	}
+	for _, name := range []string{"IDLE_0", "BEHIND"} {
+		unload()
+		before := loads()
+		require_NoError(t, js.DeleteConsumer("TEST", name))
+		time.Sleep(250 * time.Millisecond)
+		require_True(t, loads()-before <= 1)
+		require_Equal(t, mset.state().Msgs, numMsgs+1)
+	}
+
+	// Messages that others were done with a while ago must be removed too.
+	mset.checkInterestState()
+	require_Equal(t, mset.state().Msgs, numMsgs+1)
+	require_NoError(t, js.DeleteConsumer("TEST", "GONE"))
+	checkFor(t, 30*time.Second, 50*time.Millisecond, func() error {
+		if state := mset.state(); state.Msgs != 1 {
+			return fmt.Errorf("expected 1 message, got %d", state.Msgs)
+		}
+		return nil
+	})
+}
+
+func TestJetStreamConsumerSubjectFiltersCovers(t *testing.T) {
+	filters := func(subjects ...string) (sf subjectFilters) {
+		for _, subj := range subjects {
+			sf = append(sf, &subjectFilter{subject: subj})
+		}
+		return sf
+	}
+	for _, test := range []struct {
+		filters, other subjectFilters
+		covers         bool
+	}{
+		{nil, nil, true},
+		{nil, filters("foo"), true},
+		{filters("foo"), nil, false},
+		{filters("foo.*"), filters("foo.bar"), true},
+		{filters("foo.bar"), filters("foo.*"), false},
+		{filters("foo", "bar.>"), filters("bar.baz", "foo"), true},
+		{filters("foo", "bar.*"), filters("bar.>", "foo"), false},
+	} {
+		require_Equal(t, test.filters.covers(test.other), test.covers)
+	}
+}
+
+func TestJetStreamConsumerDeleteReleasesStreamHeadWithManySubjects(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.*", "bar"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "GONE", FilterSubject: "foo.*", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "OTHER", FilterSubject: "bar", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	const numMsgs = 110_000
+	for i := range numMsgs {
+		_, _, err = mset.store.StoreMsg(fmt.Sprintf("foo.%d", i), nil, nil, 0)
+		require_NoError(t, err)
+	}
+	_, _, err = mset.store.StoreMsg("bar", nil, nil, 0)
+	require_NoError(t, err)
+
+	// Would take many minutes if all subjects are checked for every message.
+	require_NoError(t, js.DeleteConsumer("TEST", "GONE"))
+	checkFor(t, 30*time.Second, 50*time.Millisecond, func() error {
+		if state := mset.state(); state.Msgs != 1 {
+			return fmt.Errorf("expected 1 message, got %d", state.Msgs)
+		}
+		return nil
+	})
+}
