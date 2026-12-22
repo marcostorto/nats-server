@@ -6607,6 +6607,12 @@ func (mset *stream) processJetStreamMsgWithBatch(subject, reply string, hdr, msg
 	mset.mu.Lock()
 	defer mset.mu.Unlock()
 
+	// Could have been stopped while waiting for the lock. The consumers are unregistered by then,
+	// so we'd skip the message for having no interest but still acknowledge it.
+	if mset.closed.Load() {
+		return errStreamClosed
+	}
+
 	s, store := mset.srv, mset.store
 
 	traceOnly := mt.traceOnly()

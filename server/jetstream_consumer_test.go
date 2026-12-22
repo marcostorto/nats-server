@@ -15572,3 +15572,83 @@ func TestJetStreamConsumerNakPreservedAcrossUnrelatedSubjectPurge(t *testing.T) 
 	_, err = sub.Fetch(1, nats.MaxWait(200*time.Millisecond))
 	require_Error(t, err, nats.ErrTimeout)
 }
+
+func TestJetStreamConsumerDeleteKeepsMessagesOfStoppingStream(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer func() { s.Shutdown() }()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	for _, name := range []string{"KEPT", "GONE"} {
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: name, AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+	}
+	for range 10 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+
+	// Same as when the stream is being stopped, its store is only stopped after all consumers.
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	gone := mset.lookupConsumer("GONE")
+	require_NotNil(t, gone)
+	mset.mu.Lock()
+	mset.closed.Store(true)
+	mset.clsMu.Lock()
+	consumers, cList, csl := mset.consumers, mset.cList, mset.csl
+	mset.consumers, mset.cList, mset.csl = nil, nil, nil
+	mset.clsMu.Unlock()
+	mset.mu.Unlock()
+
+	require_NoError(t, gone.delete())
+	require_Equal(t, mset.state().Msgs, 10)
+
+	// Let the stream actually stop.
+	mset.mu.Lock()
+	mset.clsMu.Lock()
+	mset.consumers, mset.cList, mset.csl = consumers, cList, csl
+	mset.clsMu.Unlock()
+	mset.mu.Unlock()
+	nc.Close()
+	sd := s.JetStreamConfig().StoreDir
+	s.Shutdown()
+
+	s = RunJetStreamServerOnPort(-1, sd)
+	nc, js = jsClientConnect(t, s)
+	defer nc.Close()
+	sub, err := js.PullSubscribe("foo", "KEPT", nats.Bind("TEST", "KEPT"))
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(10)
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 10)
+}
+
+func TestJetStreamConsumerInterestPublishNotAcceptedByStoppingStream(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+
+	// The stream is stopped while the message waits for the lock.
+	mset.mu.Lock()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- mset.processJetStreamMsg("foo", _EMPTY_, nil, nil, 0, 0, nil, false, false)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	mset.closed.Store(true)
+	mset.mu.Unlock()
+	require_Error(t, <-errCh, errStreamClosed)
+}

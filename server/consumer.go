@@ -7119,6 +7119,12 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 	var rmseqs []uint64
 	mset.mu.RLock()
 
+	// If the stream is stopping its consumers are already unregistered, but they still need their messages.
+	if mset.closed.Load() {
+		mset.mu.RUnlock()
+		return
+	}
+
 	// If over this amount of messages to check, optimistically call to checkInterestState().
 	// It will not always do the right thing in removing messages that lost interest, but ensures
 	// we don't degrade performance by doing a linear scan through the whole stream.
@@ -7131,6 +7137,10 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 		mset.mu.RUnlock()
 		mset.mu.Lock()
 		defer mset.mu.Unlock()
+		// Need to check again, since we didn't hold the lock.
+		if mset.closed.Load() || len(mset.consumers) > 0 {
+			return
+		}
 		mset.store.Purge()
 		var state StreamState
 		mset.store.FastState(&state)
@@ -7146,6 +7156,11 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 
 	mset.mu.RUnlock()
 	mset.mu.Lock()
+	// Need to check again, since we didn't hold the lock.
+	if mset.closed.Load() {
+		mset.mu.Unlock()
+		return
+	}
 	for seq := start; seq <= stop; seq++ {
 		if mset.noInterest(seq, co) {
 			rmseqs = append(rmseqs, seq)
